@@ -18261,6 +18261,46 @@ impl Host {
         committed_upload_buffer(&self.device, pool, size)
     }
 
+    /// Card-mapped ReBAR upload arena (`D3D12_HEAP_TYPE_GPU_UPLOAD`) when the
+    /// host supports it and VRAM has >= 512 MiB of headroom; falls back to
+    /// system-RAM [`Host::upload_buffer`] otherwise. Lets `CopyBufferRegion`
+    /// run VRAM->VRAM.
+    ///
+    /// `LARP_UPLOAD_REBAR`: unset or `1` keeps that for every piece; `0`
+    /// always uses system-RAM upload memory; `auto` keeps ReBAR only for
+    /// pieces of at most 32 KiB.
+    pub(crate) fn upload_buffer_rebar(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        fn upload_rebar_wanted(size: u64) -> bool {
+            static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            let mode = *MODE.get_or_init(|| {
+                let mode = match std::env::var("LARP_UPLOAD_REBAR").ok().map(|v| v.trim().to_ascii_lowercase()) {
+                    Some(v) if matches!(v.as_str(), "0" | "off" | "no" | "false") => 0,
+                    Some(v) if v == "auto" => 2,
+                    _ => 1,
+                };
+                tracing::info!("upload memory: ReBAR piece policy LARP_UPLOAD_REBAR={mode} (0 RAM, 1 card, 2 small only)");
+                mode
+            });
+            match mode {
+                0 => false,
+                2 => size <= (32 << 10),
+                _ => true,
+            }
+        }
+        if !upload_rebar_wanted(size) {
+            return self.upload_buffer(pool, size);
+        }
+        let headroom_ok = crate::cardmem::figures()
+            .is_none_or(|f| f.budget.saturating_sub(f.used) >= (512 << 20));
+        if headroom_ok
+            && let Some((buffer, data)) = self.card_mapped_buffer(pool, size)
+        {
+            note_buffer("upload rebar", &buffer, size);
+            return Some((buffer, data));
+        }
+        self.upload_buffer(pool, size)
+    }
+
     pub(crate) fn take_texture_upload_arena(&self) -> Option<std::sync::Arc<PooledUpload>> {
         if let Some(spare) = &self.texture_upload_spare
             && let Some(upload) = spare.try_take(reuse_texture_upload_arena)

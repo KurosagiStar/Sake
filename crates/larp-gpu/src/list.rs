@@ -507,6 +507,21 @@ unsafe impl Send for Idle {}
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
+/// Spare host lists that never ran and went back to [`IDLE`] instead of
+/// being freed, for the line in the log.
+static SPARES_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether unused spare host lists go back to [`IDLE`] (`LARP_SPARE_POOL`,
+/// default on). Off for A/B runs, which free them as before.
+fn spare_pool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SPARE_POOL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
@@ -590,7 +605,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            let never_ran = !ran.contains(&i);
+            // A spare that never ran, closed and holding no allocator, is
+            // kept like one that ran: freeing it and making the next spare
+            // took the driver's lock twice for work that already holds
+            // nothing.
+            let spare = never_ran && spare_pool_enabled() && host.released();
+            if never_ran && !spare {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
@@ -600,10 +621,18 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
             }
-            host.release();
+            if !never_ran {
+                host.release();
+            }
             let bytes = host.scratch_kept();
             to_idle.push((host, bytes));
             projected += 1;
+            if spare {
+                let kept = SPARES_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if kept.is_power_of_two() && kept >= 1024 {
+                    tracing::info!(kept, "command lists: unused spare host lists kept for reuse");
+                }
+            }
         }
         if !states.is_empty() {
             let mut drain = states.drain(..);
