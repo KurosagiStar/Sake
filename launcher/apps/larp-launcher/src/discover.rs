@@ -549,7 +549,7 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         rules,
         paths,
         console: m.launch.console,
-        legacy: false,
+        legacy: true,
     })
 }
 #[cfg(test)]
